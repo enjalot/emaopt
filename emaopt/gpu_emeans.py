@@ -20,7 +20,10 @@ Design contract:
 * Opt-in on-device dead-cluster revival (``revival=True``): uses on-device
   Gumbel-top-k sampling proportional to cluster mass to split live donors into
   unused clusters (conserving mass and, in Euclidean mode, donor mean) with no
-  host RNG walk.
+  host RNG walk.  ``revival_epsilon`` trades off degenerate-init recovery speed
+  (larger steps separate faster) against natural-data objective (the default
+  ``1e-4`` avoids excess splits); the host's opt-in ``revival_geometry=
+  "anisotropic"`` is not ported here.
 * Opt-in spherical mode (``spherical=True``): cosine nearest-centroid
   assignment, unit-norm centroids after every fold (algebraically equivalent to
   FAIR's spherical e-means update), and orthogonalized donor splitting on the
@@ -30,6 +33,9 @@ Design contract:
 * Out-of-core streaming: ``x`` is never cast to a full float64 host copy.
   Float16/float32 arrays, disk-backed ``np.memmap`` stores, and ``(read_block,
   gather, n, d)`` callback readers stream sequentially in shuffled blocks.
+  Note that block streaming shuffles contiguous ``stream_block``-row blocks and
+  rows within each block rather than a global permutation over all ``n`` rows,
+  so seeded runs will not match the array path bit-for-bit.
 * Distances are computed in row-chunks x centroid-chunks so an (n, k) distance
   matrix is never materialised.  ``dtype`` is the precision of the E-step;
   accumulators follow the host convention (float64 in the device path, float32
@@ -85,6 +91,8 @@ class GpuEmeansConfig:
             raise ValueError("nepochs must be >= 1")
         if float(self.revival_threshold) < 0.0:
             raise ValueError("revival_threshold must be >= 0")
+        if self.revival and float(self.revival_threshold) <= 0.0:
+            raise ValueError("revival=True requires revival_threshold > 0")
         if int(self.revival_every) < 1:
             raise ValueError("revival_every must be >= 1")
         if float(self.revival_epsilon) <= 0.0:
@@ -287,6 +295,7 @@ def _revive_device(
             c_src = _normalize_rows(base_c + eps * v, torch)
             c_tgt = _normalize_rows(base_c - eps * v, torch)
         else:
+            # S^0 = {-1, +1} has no tangent space, so split antipodally.
             c_src = base_c
             c_tgt = -base_c
     else:
@@ -309,8 +318,9 @@ def _revive_device(
 
 def emeans_gpu_fit(
     x: np.ndarray | None = None,
-    k: int = 1,
+    k: int | None = None,
     *,
+    config: GpuEmeansConfig | None = None,
     nepochs: int = 5,
     batch_size: int | None = None,
     alpha0: float | None = None,
@@ -344,7 +354,9 @@ def emeans_gpu_fit(
     Accepts either a 2-D array / ``np.memmap`` / ``torch.Tensor`` ``x`` (never
     copied into a full float64 host array -- each batch or block is converted
     on the fly to ``dtype`` on device) OR out-of-core ``(read_block, gather,
-    n, d)`` callbacks.
+    n, d)`` callbacks.  Pass ``config=GpuEmeansConfig(...)`` to supply the
+    hyperparameters as a validated config object (cannot be combined with a
+    conflicting explicit ``k``).
 
     ``init_centroids`` (k, d) starts from given centroids (maternal).
     ``revival=True`` enables on-device Gumbel-top-k donor-split revival.
@@ -353,6 +365,35 @@ def emeans_gpu_fit(
     """
     t0 = time.perf_counter()
     torch = _torch()
+
+    if config is not None:
+        if k is not None and int(k) != int(config.k):
+            raise ValueError(f"conflicting k={k} and config.k={config.k}")
+        k = config.k
+        nepochs = config.nepochs
+        batch_size = config.batch_size
+        alpha0 = config.alpha0
+        alpha_end_ratio = config.alpha_end_ratio
+        batch_law = config.batch_law
+        init_sample = config.init_sample
+        max_init_k = config.max_init_k
+        seed = config.seed
+        dtype = config.dtype
+        stat_dtype = config.stat_dtype
+        chunk_rows = config.chunk_rows
+        cluster_chunk = config.cluster_chunk
+        revival = config.revival
+        revival_threshold = config.revival_threshold
+        revival_every = config.revival_every
+        revival_epsilon = config.revival_epsilon
+        spherical = config.spherical
+        finalize = config.finalize
+        stream_block = config.stream_block
+        stream_blocks = config.stream_blocks
+        if device is None:
+            device = config.device
+    elif k is None:
+        raise ValueError("k is required when config is not provided")
 
     if x is not None:
         is_tensor = isinstance(x, torch.Tensor)
@@ -367,6 +408,9 @@ def emeans_gpu_fit(
         is_tensor = False
         n_rows, dim = int(n), int(d)
 
+    if read_block is not None and stream_blocks is False:
+        raise ValueError("stream_blocks=False cannot be combined with read_block")
+
     if n_rows < 1:
         raise ValueError("x is empty")
     k = int(k)
@@ -376,6 +420,8 @@ def emeans_gpu_fit(
         raise ValueError("nepochs must be >= 1")
     if float(revival_threshold) < 0.0:
         raise ValueError("revival_threshold must be >= 0")
+    if revival and float(revival_threshold) <= 0.0:
+        raise ValueError("revival=True requires revival_threshold > 0")
     if int(revival_every) < 1:
         raise ValueError("revival_every must be >= 1")
     if float(revival_epsilon) <= 0.0:

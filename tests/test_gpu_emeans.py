@@ -28,30 +28,46 @@ def _unit_clusters(n: int = 2400, k: int = 8, d: int = 32, noise: float = 0.08, 
 
 
 class TestGpuEmeansConfig:
-    def test_revival_spherical_finalize_accepted(self):
+    def test_revival_spherical_finalize_accepted_and_wired(self):
+        x, _, _ = _unit_clusters(n=800, k=4, d=16, noise=0.08, seed=2)
         cfg = GpuEmeansConfig(
-            k=16,
+            k=4,
             nepochs=3,
             revival=True,
             revival_threshold=0.1,
             revival_every=5,
             spherical=True,
             finalize=True,
-            stream_block=1024,
+            stream_block=256,
+            device=DEVICE,
         )
-        assert cfg.revival is True
-        assert cfg.spherical is True
-        assert cfg.finalize is True
+        res = emeans_gpu_fit(x, config=cfg)
+        assert res.centroids.shape == (4, 16)
+        assert res.extras["revival"] is True
+        assert res.extras["spherical"] is True
+        assert res.extras["finalize"] is True
+        assert np.allclose(np.linalg.norm(res.centroids, axis=1), 1.0, atol=1e-6)
 
     def test_invalid_params_rejected(self):
         with pytest.raises(ValueError, match="revival_threshold"):
             GpuEmeansConfig(k=4, revival_threshold=-0.1)
+        with pytest.raises(ValueError, match="revival=True requires revival_threshold > 0"):
+            GpuEmeansConfig(k=4, revival=True, revival_threshold=0.0)
         with pytest.raises(ValueError, match="revival_every"):
             GpuEmeansConfig(k=4, revival_every=0)
         with pytest.raises(ValueError, match="revival_epsilon"):
             GpuEmeansConfig(k=4, revival_epsilon=0.0)
         with pytest.raises(ValueError, match="stream_block"):
             GpuEmeansConfig(k=4, stream_block=0)
+        x = np.zeros((16, 4), dtype=np.float32)
+        with pytest.raises(ValueError, match="revival=True requires revival_threshold > 0"):
+            emeans_gpu_fit(x, 2, revival=True, revival_threshold=0.0, device=DEVICE)
+        with pytest.raises(ValueError, match="stream_blocks=False"):
+            emeans_gpu_fit(
+                None, 2, stream_blocks=False,
+                read_block=lambda a, b: x[a:b], gather=lambda i: x[i],
+                n=16, d=4, device=DEVICE,
+            )
 
 
 class TestOnDeviceRevival:
@@ -143,14 +159,30 @@ class TestSphericalAndFinalize:
         assert res.objective == pytest.approx(expected_obj, rel=1e-4, abs=1e-5)
 
     def test_finalize_matches_exact_cluster_means(self):
-        rng = np.random.default_rng(3)
-        x = rng.normal(size=(1500, 12)).astype(np.float32)
+        # Well-separated unit clusters: the assignment is stable across the
+        # finalize decode, so the returned centroids must equal the exact
+        # means of the data assigned to each label.
+        x, _, _ = _unit_clusters(n=3000, k=6, d=12, noise=0.05, seed=3)
         res = emeans_gpu_fit(
             x, 6, nepochs=4, batch_size=128, finalize=True, seed=0, device=DEVICE,
         )
         assert res.extras["finalize"] is True
         assert np.isfinite(res.centroids).all()
         assert res.objective > 0.0
+        labels = np.asarray(res.labels)
+        exact = np.stack(
+            [
+                x[labels == j].mean(axis=0)
+                if np.any(labels == j)
+                else np.full(x.shape[1], np.nan)
+                for j in range(6)
+            ]
+        )
+        occupied = ~np.isnan(exact[:, 0])
+        assert occupied.all()
+        np.testing.assert_allclose(
+            res.centroids[occupied], exact[occupied], rtol=0, atol=1e-4
+        )
 
 
 class TestOutOfCoreStreaming:
@@ -194,3 +226,38 @@ class TestOutOfCoreStreaming:
         assert res.centroids.shape == (8, 20)
         assert res.labels.shape == (2500,)
         assert res.extras["mean_cosine"] > 0.88
+        # Same data through the array path: the callback result must be
+        # within a stated tolerance of it (streaming changes the shuffle,
+        # so exact agreement is not expected).
+        res_arr = emeans_gpu_fit(
+            x16, 8, nepochs=3, batch_size=200, spherical=True, revival=True,
+            finalize=True, seed=0, device=DEVICE,
+        )
+        assert (
+            abs(res.extras["mean_cosine"] - res_arr.extras["mean_cosine"]) < 0.03
+        )
+        assert res.objective < res_arr.objective * 1.25
+
+    def test_memmap_auto_stream_threshold(self, tmp_path, monkeypatch):
+        import emaopt.gpu_emeans as gm
+
+        x, _, _ = _unit_clusters(n=1000, k=6, d=16, noise=0.1, seed=13)
+        mm_path = tmp_path / "auto.f16.npy"
+        np.save(mm_path, x.astype(np.float16))
+        mm = np.load(mm_path, mmap_mode="r")  # 32,000 bytes
+
+        # Above threshold -> auto-streams with stream_blocks=None
+        monkeypatch.setattr(gm, "_MEMMAP_STREAM_THRESHOLD_BYTES", mm.nbytes - 1)
+        r_over = emeans_gpu_fit(
+            mm, 6, nepochs=2, batch_size=200, spherical=True, stream_block=256,
+            seed=0, device=DEVICE,
+        )
+        assert r_over.extras["streamed"] is True
+
+        # Below threshold -> stays on direct array path
+        monkeypatch.setattr(gm, "_MEMMAP_STREAM_THRESHOLD_BYTES", mm.nbytes + 1)
+        r_under = emeans_gpu_fit(
+            mm, 6, nepochs=2, batch_size=200, spherical=True, stream_block=256,
+            seed=0, device=DEVICE,
+        )
+        assert r_under.extras["streamed"] is False
