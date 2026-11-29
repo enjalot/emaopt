@@ -248,10 +248,13 @@ law (fitted batch size + cosine alpha grid, EMA fold) and was measured at
 30k rows x 128 dims x k=1000 on a 4090: 0.25 s device vs 4.2 s host (~17x),
 overlap -0.07% objective gap; the same fit at 100k x 128 x k=5000: 3.1 s vs
 85.1 s (27.4x), objective gap -0.27%, 0 dead clusters. UMAP at 50k x 128
-(100 epochs): 3.0 s, adjusted rand 1.0. Honest limits: no cluster revival on
-the device arm (host RNG walk — the config raises if `revival=True`), no
-6M/100M-row run yet (2-4x validated at real scale and at synthetic 1m scale,
-both bounded in GPU memory). The Voronoi stage is a straightforward Lloyd pass
+(100 epochs): 3.0 s, adjusted rand 1.0. `emeans_gpu_fit` also supports opt-in
+on-device Gumbel-top-k dead-cluster revival (`revival=True`), spherical/cosine
+mode (`spherical=True`), final-epoch closing means (`finalize=True`), and
+out-of-core memmap/callback block streaming without copying the dataset to
+float64 on host. Honest limits: no 6M/100M-row run yet (2-4x validated at real
+scale and at synthetic 1m scale, both bounded in GPU memory). The Voronoi stage
+is a straightforward Lloyd pass
 with a deterministic greedy k-means++ init over a subsample — Lloyd converges
 and every group is used at ≤1k groups (chunked row processing keeps it inside
 GPU memory at 1M rows); at 2k groups Lloyd plateaus (converged=false) — reported
